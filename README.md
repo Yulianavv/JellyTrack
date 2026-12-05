@@ -346,23 +346,6 @@ Todas las capturas presentadas a continuación fueron obtenidas directamente de 
 
 ---
 
-## Tabla de cumplimiento de la actividad
-
-| Requisito | Estado | Evidencia / Archivo |
-|---|---|---|
-| Dos microservicios independientes en Python 3.12 + FastAPI + Pydantic | Cumplido | [order-service/app/main.py](order-service/app/main.py), [inventory-service/app/main.py](inventory-service/app/main.py) |
-| Catálogo de cosméticos (SHEGLAM, Huda Beauty, Rare Beauty) | Cumplido | [inventory-service/app/data/catalog.py](inventory-service/app/data/catalog.py) |
-| Comunicación HTTPX con verificación previa de inventario y rollback | Cumplido | [order-service/app/clients/inventory_client.py](order-service/app/clients/inventory_client.py), [order-service/app/services/order_service.py](order-service/app/services/order_service.py) |
-| Escenarios controlados (`200`, `409`, `500`, latencia de 3 s) validados con Pydantic | Cumplido | [02-logs-info.png](docs/screenshots/02-logs-info.png), [03-logs-warning.png](docs/screenshots/03-logs-warning.png), [04-logs-error.png](docs/screenshots/04-logs-error.png), [07-latency.png](docs/screenshots/07-latency.png) |
-| Logs JSON en consola + exportación real por OTLP con `trace_id`/`span_id` | Cumplido | [05-structured-logs.png](docs/screenshots/05-structured-logs.png) |
-| Trazas distribuidas, propagación de contexto y excepciones en spans | Cumplido | [06-distributed-traces.png](docs/screenshots/06-distributed-traces.png), [12-service-map.png](docs/screenshots/12-service-map.png), [13-exceptions.png](docs/screenshots/13-exceptions.png) |
-| Métricas de solicitudes, errores y latencia sin alta cardinalidad | Cumplido | [08-metrics.png](docs/screenshots/08-metrics.png), [08b-service-metrics-order.png](docs/screenshots/08b-service-metrics-order.png) |
-| Contenerización con Docker, Docker Compose, DNS interno y SigNoz autogestionado | Cumplido | [docker-compose.yml](docker-compose.yml), [.env.example](.env.example), [01-services.png](docs/screenshots/01-services.png) |
-| Pruebas automatizadas con Pytest y generador de tráfico reproducible | Cumplido | [tests/test_jellytrack_scenarios.py](tests/test_jellytrack_scenarios.py), [scripts/generate_traffic.py](scripts/generate_traffic.py) |
-| Documentación Swagger, análisis de observabilidad y auditoría de evidencias | Cumplido | [09-swagger.png](docs/screenshots/09-swagger.png), [docs/observability-analysis.md](docs/observability-analysis.md), [docs/screenshots-verification.md](docs/screenshots-verification.md) |
-
----
-
 ## Conclusiones
 
 1. La separación entre `order-service` e `inventory-service` con comunicación asíncrona HTTPX y acciones compensatorias permite mantener consistencia del inventario incluso ante errores parciales o falta de stock.
