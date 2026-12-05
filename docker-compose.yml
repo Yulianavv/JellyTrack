@@ -1,0 +1,283 @@
+name: jellytrack
+
+networks:
+  jellytrack-network:
+    name: jellytrack-network
+    driver: bridge
+  signoz-network:
+    name: signoz-network
+    driver: bridge
+
+services:
+  # ============================================================================
+  # JellyTrack Microservices
+  # ============================================================================
+  inventory-service:
+    build:
+      context: ./inventory-service
+      dockerfile: Dockerfile
+    container_name: jellytrack-inventory-service
+    environment:
+      - OTEL_SERVICE_NAME=inventory-service
+      - DEPLOYMENT_ENVIRONMENT=${DEPLOYMENT_ENVIRONMENT:-academic}
+      - INVENTORY_SERVICE_HOST=0.0.0.0
+      - INVENTORY_SERVICE_PORT=8001
+      - ARTIFICIAL_LATENCY_SECONDS=${ARTIFICIAL_LATENCY_SECONDS:-3.0}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://signoz-ingester:4318}
+      - OTEL_METRIC_EXPORT_INTERVAL_MS=${OTEL_METRIC_EXPORT_INTERVAL_MS:-5000}
+    ports:
+      - "${INVENTORY_SERVICE_PORT:-8001}:8001"
+    depends_on:
+      signoz-ingester:
+        condition: service_started
+    networks:
+      - jellytrack-network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  order-service:
+    build:
+      context: ./order-service
+      dockerfile: Dockerfile
+    container_name: jellytrack-order-service
+    environment:
+      - OTEL_SERVICE_NAME=order-service
+      - DEPLOYMENT_ENVIRONMENT=${DEPLOYMENT_ENVIRONMENT:-academic}
+      - ORDER_SERVICE_HOST=0.0.0.0
+      - ORDER_SERVICE_PORT=8000
+      - INVENTORY_SERVICE_URL=${INVENTORY_SERVICE_URL:-http://inventory-service:8001}
+      - HTTP_TIMEOUT_SECONDS=${HTTP_TIMEOUT_SECONDS:-10.0}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://signoz-ingester:4318}
+      - OTEL_METRIC_EXPORT_INTERVAL_MS=${OTEL_METRIC_EXPORT_INTERVAL_MS:-5000}
+    ports:
+      - "${ORDER_SERVICE_PORT:-8000}:8000"
+    depends_on:
+      inventory-service:
+        condition: service_healthy
+      signoz-ingester:
+        condition: service_started
+    networks:
+      - jellytrack-network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # ============================================================================
+  # Self-Hosted SigNoz Official Stack (Pinned Compatible Versions)
+  # ============================================================================
+  signoz-telemetrykeeper-clickhousekeeper-0:
+    image: clickhouse/clickhouse-keeper:${CLICKHOUSE_VERSION:-25.12.5}
+    container_name: signoz-telemetrykeeper-clickhousekeeper-0
+    entrypoint:
+      - /usr/bin/clickhouse-keeper
+      - --config-file=/etc/clickhouse-keeper/keeper.yaml
+    volumes:
+      - signoz-telemetrykeeper-0-data:/var/lib/clickhouse-keeper
+      - ./deploy/signoz/telemetrykeeper/clickhousekeeper/keeper-0.yaml:/etc/clickhouse-keeper/keeper.yaml:ro
+    networks:
+      - signoz-network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "clickhouse-keeper-client",
+          "-h",
+          "localhost",
+          "-p",
+          "9181",
+          "-q",
+          "ls",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  signoz-telemetrystore-clickhouse-user-scripts:
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-25.12.5}
+    container_name: signoz-telemetrystore-clickhouse-user-scripts
+    command:
+      - bash
+      - -c
+      - |-
+        version="v0.0.1"
+        node_os=$$(uname -s | tr '[:upper:]' '[:lower:]')
+        node_arch=$$(uname -m | sed s/aarch64/arm64/ | sed s/x86_64/amd64/)
+        if [ -x /var/lib/clickhouse/user_scripts/histogramQuantile ]; then
+          echo "histogramQuantile binary already installed."
+          exit 0
+        fi
+        echo "Fetching histogram-binary for $${node_os}/$${node_arch}"
+        cd /tmp
+        wget -O histogram-quantile.tar.gz "https://github.com/SigNoz/signoz/releases/download/histogram-quantile%2F$${version}/histogram-quantile_$${node_os}_$${node_arch}.tar.gz"
+        tar -xvzf histogram-quantile.tar.gz
+        mv histogram-quantile /var/lib/clickhouse/user_scripts/histogramQuantile
+        chmod +x /var/lib/clickhouse/user_scripts/histogramQuantile
+    volumes:
+      - signoz-telemetrystore-user-scripts:/var/lib/clickhouse/user_scripts
+    networks:
+      - signoz-network
+    restart: on-failure
+
+  signoz-telemetrystore-clickhouse-0-0:
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-25.12.5}
+    container_name: signoz-telemetrystore-clickhouse-0-0
+    depends_on:
+      signoz-telemetrykeeper-clickhousekeeper-0:
+        condition: service_healthy
+      signoz-telemetrystore-clickhouse-user-scripts:
+        condition: service_completed_successfully
+    environment:
+      - CLICKHOUSE_SKIP_USER_SETUP=1
+      - CLICKHOUSE_CONFIG=/etc/clickhouse-server/config-0-0.yaml
+    volumes:
+      - signoz-telemetrystore-0-0-data:/var/lib/clickhouse
+      - signoz-telemetrystore-user-scripts:/var/lib/clickhouse/user_scripts:ro
+      - ./deploy/signoz/telemetrystore/clickhouse/config-0-0.yaml:/etc/clickhouse-server/config-0-0.yaml:ro
+      - ./deploy/signoz/telemetrystore/clickhouse/functions.yaml:/etc/clickhouse-server/functions.yaml:ro
+    networks:
+      - signoz-network
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    restart: unless-stopped
+
+  signoz-metastore-postgres-0:
+    image: postgres:${POSTGRES_VERSION:-16.8-alpine}
+    container_name: signoz-metastore-postgres-0
+    environment:
+      - POSTGRES_DB=${SIGNOZ_POSTGRES_DB:-signoz}
+      - POSTGRES_USER=${SIGNOZ_POSTGRES_USER:-signoz}
+      - POSTGRES_PASSWORD=${SIGNOZ_POSTGRES_PASSWORD:-signoz}
+    volumes:
+      - signoz-metastore-postgres-0-data:/var/lib/postgresql/data
+    networks:
+      - signoz-network
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${SIGNOZ_POSTGRES_USER:-signoz} -d ${SIGNOZ_POSTGRES_DB:-signoz}",
+        ]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  signoz-telemetrystore-migrator:
+    image: signoz/signoz-otel-collector:${SIGNOZ_OTEL_COLLECTOR_VERSION:-v0.166.0}
+    container_name: signoz-telemetrystore-migrator
+    depends_on:
+      signoz-telemetrystore-clickhouse-0-0:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+    command:
+      - -c
+      - |
+        /signoz-otel-collector migrate ready &&
+        /signoz-otel-collector migrate bootstrap &&
+        /signoz-otel-collector migrate sync up &&
+        /signoz-otel-collector migrate async up
+    environment:
+      - SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN=tcp://signoz-telemetrystore-clickhouse-0-0:9000
+      - SIGNOZ_OTEL_COLLECTOR_TIMEOUT=${SIGNOZ_OTEL_COLLECTOR_TIMEOUT:-10m}
+    networks:
+      - signoz-network
+    restart: on-failure
+
+  signoz-signoz-0:
+    image: signoz/signoz:${SIGNOZ_VERSION:-v0.153.0}
+    container_name: signoz-signoz-0
+    depends_on:
+      signoz-metastore-postgres-0:
+        condition: service_healthy
+      signoz-telemetrystore-clickhouse-0-0:
+        condition: service_healthy
+      signoz-telemetrystore-migrator:
+        condition: service_completed_successfully
+    environment:
+      - SIGNOZ_SQLSTORE_PROVIDER=postgres
+      - SIGNOZ_SQLSTORE_POSTGRES_DSN=postgres://${SIGNOZ_POSTGRES_USER:-signoz}:${SIGNOZ_POSTGRES_PASSWORD:-signoz}@signoz-metastore-postgres-0:5432/${SIGNOZ_POSTGRES_DB:-signoz}?sslmode=disable
+      - SIGNOZ_TELEMETRYSTORE_PROVIDER=clickhouse
+      - SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN=tcp://signoz-telemetrystore-clickhouse-0-0:9000
+    ports:
+      - "${SIGNOZ_UI_PORT:-8080}:8080"
+    networks:
+      - signoz-network
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/api/v1/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  signoz-ingester:
+    image: signoz/signoz-otel-collector:${SIGNOZ_OTEL_COLLECTOR_VERSION:-v0.166.0}
+    container_name: signoz-ingester
+    depends_on:
+      signoz-telemetrystore-clickhouse-0-0:
+        condition: service_healthy
+      signoz-telemetrystore-migrator:
+        condition: service_completed_successfully
+      signoz-signoz-0:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+    command:
+      - -c
+      - |
+        /signoz-otel-collector migrate sync check &&
+        /signoz-otel-collector --config=/etc/otel-collector-config.yaml
+    environment:
+      - SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN=tcp://signoz-telemetrystore-clickhouse-0-0:9000
+      - SIGNOZ_OTEL_COLLECTOR_TIMEOUT=${SIGNOZ_OTEL_COLLECTOR_TIMEOUT:-10m}
+      - LOW_CARDINAL_EXCEPTION_GROUPING=${LOW_CARDINAL_EXCEPTION_GROUPING:-false}
+    ports:
+      - "${OTLP_GRPC_PORT:-4317}:4317"
+      - "${OTLP_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./deploy/signoz/ingester/ingester.yaml:/etc/otel-collector-config.yaml:ro
+    networks:
+      signoz-network: {}
+      jellytrack-network:
+        aliases:
+          - signoz-ingester
+    restart: unless-stopped
+
+volumes:
+  signoz-metastore-postgres-0-data:
+    name: signoz-metastore-postgres-0-data
+  signoz-telemetrykeeper-0-data:
+    name: signoz-telemetrykeeper-0-data
+  signoz-telemetrystore-0-0-data:
+    name: signoz-telemetrystore-0-0-data
+  signoz-telemetrystore-user-scripts:
+    name: signoz-telemetrystore-user-scripts
